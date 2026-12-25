@@ -1,0 +1,23 @@
+[project]
+name = "krx-etf-market-making"
+version = "0.1.0"
+description = "KRX ETF market-making research: KIS Open API data collection and NautilusTrader backtests"
+requires-python = ">=3.13,<3.15"
+dependencies = [
+    # v2 is a release candidate: specifying an rc version lets uv pick prereleases
+    "nautilus_trader>=2.0.0rc11",
+    "numpy",
+    "pandas",
+    "pyarrow",
+    "requests>=2.34",
+    "websockets>=17.4",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.uv]
+package = false  # scripts run with `python -m krx.<module>` from the repo root
+python-preference = "only-managed"

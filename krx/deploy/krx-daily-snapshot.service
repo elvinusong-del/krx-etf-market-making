@@ -1,0 +1,11 @@
+[Unit]
+Description=KRX ETF daily snapshot (constituents, NAV history, price)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/krx-etf-market-making
+EnvironmentFile=/etc/krx-collector.env
+ExecStart=/home/ubuntu/.local/bin/uv run --frozen python -m krx.daily_snapshot

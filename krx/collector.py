@@ -1,0 +1,300 @@
+"""KIS real-time collector: saves raw WebSocket messages for later backtests.
+
+    uv run python -m krx.collector            # needs KIS_APP_KEY / KIS_APP_SECRET
+
+Output (one folder per KST trading day):
+
+    data/raw/krx/ws/<YYYYMMDD>/<tr_id>.txt   lines: "<recv_ns>\\t<raw message>"
+    data/raw/krx/ws/<YYYYMMDD>/events.csv    connect / disconnect / subscribe results
+
+- Raw messages are stored unchanged; parsing into Nautilus types happens later.
+- recv_ns is this machine's UTC receive time in ns (KIS time fields are coarse and
+  the NAV feed has none).
+- Disconnected spans are the gaps between "disconnect" and the next "subscribed_all"
+  event; backtests must skip them.
+- After a reconnect the order book is rebuilt from fresh messages only.
+- Outside the collection window (weekdays 08:00-18:10 KST) the socket is closed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import csv
+import gzip
+import json
+import logging
+import shutil
+import threading
+import time
+from datetime import datetime, time as dtime, timedelta
+from pathlib import Path
+from typing import Callable
+
+import websockets
+
+from krx import kis, universe
+
+log = logging.getLogger("krx.collector")
+
+DEFAULT_ROOT = Path(__file__).resolve().parents[1] / "data" / "raw" / "krx" / "ws"
+WINDOW_START = dtime(8, 0)  # pre-open auction starts 08:30
+WINDOW_END = dtime(18, 10)  # after-hours single price ends 18:00
+SUBSCRIBE_GAP = 0.06  # seconds between subscribe messages (official sample: 0.05 s)
+
+
+def kst(ns: int) -> datetime:
+    return datetime.fromtimestamp(ns / 1e9, kis.KST)
+
+
+def in_window(now: datetime) -> bool:
+    return now.weekday() < 5 and WINDOW_START <= now.time() < WINDOW_END
+
+
+def seconds_to_window(now: datetime) -> float:
+    """Seconds until the next window opens (0 if inside)."""
+    if in_window(now):
+        return 0.0
+    day = now.date()
+    for _ in range(8):
+        start = datetime.combine(day, WINDOW_START, kis.KST)
+        if start > now and start.weekday() < 5:
+            return (start - now).total_seconds()
+        day += timedelta(days=1)
+    raise RuntimeError("no window within a week")
+
+
+def subscribe_message(approval_key: str, tr_id: str, tr_key: str, tr_type: str = "1") -> str:
+    """tr_type "1" = register, "2" = unregister (official sample data_fetch())."""
+    return json.dumps({
+        "header": {"approval_key": approval_key, "custtype": "P", "tr_type": tr_type,
+                   "content-type": "utf-8"},
+        "body": {"input": {"tr_id": tr_id, "tr_key": tr_key}},
+    })
+
+
+class RawStore:
+    """Appends raw lines per KST day and tr_id; gzips finished days."""
+
+    def __init__(self, root: Path, compress: bool = True):
+        self.root = root
+        self.compress = compress
+        self.day: str | None = None
+        self.files: dict[str, object] = {}
+        self.events_file = None
+        self.events: csv.writer | None = None
+        self._threads: list[threading.Thread] = []
+
+    def _roll(self, ns: int) -> None:
+        day = kst(ns).strftime("%Y%m%d")
+        if day == self.day:
+            return
+        old = self.day
+        self.close()
+        self.day = day
+        d = self.root / day
+        d.mkdir(parents=True, exist_ok=True)
+        new = not (d / "events.csv").exists()
+        self.events_file = open(d / "events.csv", "a", newline="", encoding="utf-8")
+        self.events = csv.writer(self.events_file)
+        if new:
+            self.events.writerow(["recv_ns", "kst", "event", "detail"])
+        if old and self.compress:
+            t = threading.Thread(target=gzip_day, args=(self.root / old,), daemon=True)
+            t.start()
+            self._threads.append(t)
+
+    def write(self, tr_id: str, ns: int, raw: str) -> None:
+        self._roll(ns)
+        f = self.files.get(tr_id)
+        if f is None:
+            f = open(self.root / self.day / f"{tr_id}.txt", "a", encoding="utf-8")
+            self.files[tr_id] = f
+        f.write(f"{ns}\t{raw}\n")
+
+    def event(self, ns: int, name: str, detail: str = "") -> None:
+        self._roll(ns)
+        self.events.writerow([ns, kst(ns).isoformat(timespec="milliseconds"), name, detail])
+        self.events_file.flush()
+        log.info("%s %s", name, detail)
+
+    def flush(self) -> None:
+        for f in self.files.values():
+            f.flush()
+
+    def close(self) -> None:
+        for f in self.files.values():
+            f.close()
+        self.files = {}
+        if self.events_file:
+            self.events_file.close()
+            self.events_file = None
+
+    def join(self) -> None:
+        for t in self._threads:
+            t.join()
+
+
+def gzip_day(folder: Path) -> None:
+    """Compress <tr_id>.txt files of a finished day (events.csv stays plain)."""
+    for f in folder.glob("*.txt"):
+        gz = f.with_suffix(".txt.gz")
+        with open(f, "rb") as src, gzip.open(gz, "ab") as dst:
+            shutil.copyfileobj(src, dst)
+        f.unlink()
+
+
+def classify(raw: str) -> tuple[str, str]:
+    """('data', tr_id) for '0|TR|count|body' / '1|...' (encrypted), else ('system', tr_id)."""
+    if raw[:1] in ("0", "1"):
+        parts = raw.split("|", 3)
+        if len(parts) == 4:
+            return "data", parts[1]
+        return "bad", "UNKNOWN"
+    try:
+        return "system", json.loads(raw)["header"]["tr_id"]
+    except (ValueError, KeyError, TypeError):
+        return "bad", "UNKNOWN"
+
+
+class Collector:
+    def __init__(self, store: RawStore, subs: list[tuple[str, str]],
+                 get_key: Callable[[], str], ws_url: str = kis.WS_URL,
+                 clock: Callable[[], datetime] = lambda: datetime.now(kis.KST),
+                 window: Callable[[datetime], bool] = in_window,
+                 max_backoff: float = 60.0):
+        self.store = store
+        self.subs = subs
+        self.get_key = get_key
+        self.ws_url = ws_url
+        self.clock = clock
+        self.window = window
+        self.max_backoff = max_backoff
+        self.stop = asyncio.Event()
+        self.pending: set[tuple[str, str]] = set()
+        self.failed: dict[tuple[str, str], str] = {}
+
+    async def run(self) -> None:
+        backoff = 1.0
+        while not self.stop.is_set():
+            now = self.clock()
+            if not self.window(now):
+                await self._sleep(min(seconds_to_window(now), 60.0))
+                continue
+            started = time.monotonic()
+            try:
+                await self._session()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # network errors, server close, auth failure
+                self.store.event(time.time_ns(), "disconnect", f"{type(e).__name__}: {e}"[:300])
+            else:
+                self.store.event(time.time_ns(), "disconnect", "closed")
+            if self.stop.is_set():
+                break
+            if time.monotonic() - started > 120:  # it ran for a while: start over
+                backoff = 1.0
+            await self._sleep(backoff)
+            backoff = min(backoff * 2, self.max_backoff)
+
+    async def _sleep(self, seconds: float) -> None:
+        try:
+            await asyncio.wait_for(self.stop.wait(), timeout=max(seconds, 0.0))
+        except TimeoutError:
+            pass
+
+    async def _session(self) -> None:
+        key = await asyncio.to_thread(self.get_key)
+        async with websockets.connect(self.ws_url, max_size=None, open_timeout=15) as ws:
+            self.store.event(time.time_ns(), "connect", self.ws_url)
+            self.pending = set(self.subs)
+            self.failed = {}
+            sub_task = asyncio.create_task(self._subscribe(ws, key))
+            last_flush = time.monotonic()
+            try:
+                while not self.stop.is_set():
+                    if not self.window(self.clock()):
+                        self.store.event(time.time_ns(), "window_closed")
+                        return
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                    except TimeoutError:
+                        raw = None
+                    if raw is not None:
+                        await self._handle(ws, raw)
+                    if time.monotonic() - last_flush >= 1.0:
+                        self.store.flush()
+                        last_flush = time.monotonic()
+            finally:
+                sub_task.cancel()
+                self.store.flush()
+
+    async def _subscribe(self, ws, key: str) -> None:
+        for tr_id, tr_key in self.subs:
+            await ws.send(subscribe_message(key, tr_id, tr_key))
+            await asyncio.sleep(SUBSCRIBE_GAP)
+
+    async def _handle(self, ws, raw: str | bytes) -> None:
+        ns = time.time_ns()
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        kind, tr_id = classify(raw)
+        if kind == "data":
+            self.store.write(tr_id, ns, raw)
+            return
+        if kind == "bad":
+            self.store.write("UNKNOWN", ns, raw)
+            return
+        msg = json.loads(raw)
+        if tr_id == "PINGPONG":
+            await ws.pong(raw.encode("utf-8"))  # as in the official sample
+            return
+        header, body = msg.get("header", {}), msg.get("body", {})
+        sub = (tr_id, header.get("tr_key", ""))
+        text = f"{sub[0]} {sub[1]} rt_cd={body.get('rt_cd')} {body.get('msg_cd', '')} {body.get('msg1', '')}"
+        if sub in self.pending:
+            self.pending.discard(sub)
+            if body.get("rt_cd") == "0":
+                self.store.event(ns, "subscribe_ok", text)
+            else:
+                self.failed[sub] = text
+                self.store.event(ns, "subscribe_fail", text)
+            if not self.pending:
+                self.store.event(ns, "subscribed_all",
+                                 f"ok={len(self.subs) - len(self.failed)} fail={len(self.failed)}")
+        else:
+            self.store.event(ns, "system", text)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    p.add_argument("--always", action="store_true", help="ignore the collection window (testing)")
+    p.add_argument("--minutes", type=float, default=0, help="stop after N minutes (testing)")
+    args = p.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    cred = kis.Credentials.from_env()
+    subs = universe.subscriptions()
+    store = RawStore(args.root)
+    window = (lambda now: True) if args.always else in_window
+    col = Collector(store, subs, lambda: kis.get_approval_key(cred), window=window)
+    log.info("subscriptions: %d -> %s", len(subs), args.root)
+
+    async def runner():
+        if args.minutes:
+            asyncio.get_running_loop().call_later(args.minutes * 60, col.stop.set)
+        await col.run()
+
+    try:
+        asyncio.run(runner())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        store.event(time.time_ns(), "stopped")
+        store.close()
+        store.join()
+
+
+if __name__ == "__main__":
+    main()

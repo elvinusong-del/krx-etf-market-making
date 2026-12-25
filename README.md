@@ -1,0 +1,42 @@
+# KRX ETF Market Making (NautilusTrader)
+
+국내 ETF 중 **같은 지수를 추종하는 대표 ETF가 따로 있는 2·3등 상품**을 대상으로 한 마켓메이킹 전략 리서치입니다.
+공정가는 거래가 가장 많은 대표 ETF(KODEX 200, KODEX 코스닥150 등)로 계산하고, 대상 ETF의 넓은 스프레드 안쪽에 호가를 냅니다.
+
+> 현재 단계: **실시간 데이터 수집**. 백테스트 결과는 데이터가 쌓이면 추가합니다.
+
+## 대상
+
+| 구분 | 종목 |
+|---|---|
+| 마켓메이킹 대상 | KIWOOM 코스닥150, ACE 코스닥150, RISE 코스닥150, HANARO 코스닥150, SOL 200TR, 파워 200 |
+| 공정가 기준 | KODEX 200, KODEX 코스닥150, KODEX 200TR, TIGER 코스닥150 |
+| 지수 | KOSPI200, 코스닥150, KOSPI200 TR |
+
+## 데이터 수집
+
+한국투자증권 Open API(KIS) WebSocket으로 호가(10단계), 체결, 실시간 NAV, 지수를 받아 **원본 메시지 그대로** 저장합니다.
+과거 틱 데이터는 API로 받을 수 없어서 직접 쌓습니다.
+
+- 실시간 등록 35건 (KIS 한도: 세션당 41건)
+- 받은 시각(ns)을 함께 저장, 연결 끊김·재접속 구간을 기록해 백테스트에서 제외
+- 매일 장 전·후 구성종목(PDF), NAV 이력 저장 (REST)
+- 오라클 클라우드 Ubuntu 서버에서 systemd 서비스로 실행
+
+## 코드
+
+```
+krx/universe.py         대상·기준·지수 목록, 실시간 등록 목록 (41건 한도 검사)
+krx/kis.py              KIS 인증(접속키, 접근토큰 캐시), REST 조회
+krx/collector.py        실시간 수집기 (원본 저장, 자동 재접속, 이벤트 기록)
+krx/daily_snapshot.py   구성종목·NAV 이력·현재가 일일 저장
+krx/deploy/             서버 설치 스크립트, systemd 서비스·타이머
+tests/                  테스트 (가짜 KIS 서버로 재접속까지 확인)
+```
+
+```bash
+uv sync
+uv run pytest -q
+KIS_APP_KEY=... KIS_APP_SECRET=... uv run python -m krx.collector --always --minutes 5   # 시험 수집
+bash krx/deploy/setup_server.sh                                                          # 서버 설치
+```

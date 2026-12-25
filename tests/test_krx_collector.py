@@ -1,0 +1,192 @@
+import asyncio
+import gzip
+import json
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+import websockets
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # krx/ lives at the repo root
+
+from krx import collector, daily_snapshot, kis, universe
+from krx.collector import Collector, RawStore, classify, in_window, seconds_to_window
+
+KST = kis.KST
+
+
+# ---------- universe ----------
+
+def test_subscriptions_fit_kis_limit():
+    subs = universe.subscriptions()
+    assert len(subs) <= universe.SUBSCRIPTION_LIMIT - universe.RESERVED
+    assert len(set(subs)) == len(subs)
+    assert len(universe.TARGETS) == 6
+    for code in universe.TARGETS:  # every target has book + trades
+        assert (universe.TR_BOOK, code) in subs and (universe.TR_TRADE, code) in subs
+
+
+# ---------- window ----------
+
+def test_window_weekday_hours():
+    fri = datetime(2026, 12, 25, 12, 0, tzinfo=KST)  # Friday
+    assert in_window(fri)
+    assert not in_window(fri.replace(hour=7, minute=59))
+    assert in_window(fri.replace(hour=8, minute=0))
+    assert not in_window(fri.replace(hour=18, minute=10))
+    assert not in_window(datetime(2026, 12, 26, 12, 0, tzinfo=KST))  # Saturday
+
+
+def test_seconds_to_window_skips_weekend():
+    fri_night = datetime(2026, 12, 25, 19, 0, tzinfo=KST)
+    mon_open = datetime(2026, 12, 28, 8, 0, tzinfo=KST)
+    assert seconds_to_window(fri_night) == (mon_open - fri_night).total_seconds()
+    assert seconds_to_window(datetime(2026, 12, 25, 9, 0, tzinfo=KST)) == 0
+
+
+# ---------- messages ----------
+
+def test_subscribe_message_format():
+    m = json.loads(collector.subscribe_message("KEY", "H0STCNT0", "316670"))
+    assert m == {"header": {"approval_key": "KEY", "custtype": "P", "tr_type": "1",
+                            "content-type": "utf-8"},
+                 "body": {"input": {"tr_id": "H0STCNT0", "tr_key": "316670"}}}
+
+
+def test_classify():
+    assert classify("0|H0STCNT0|001|316670^090001^5845") == ("data", "H0STCNT0")
+    assert classify("1|H0STCNI0|001|ENCRYPTED") == ("data", "H0STCNI0")
+    assert classify('{"header":{"tr_id":"PINGPONG","datetime":"20261228090000"}}') == ("system", "PINGPONG")
+    assert classify("garbage") == ("bad", "UNKNOWN")
+
+
+# ---------- storage ----------
+
+def ns(dt: datetime) -> int:
+    return int(dt.timestamp() * 1e9)
+
+
+def test_raw_store_rolls_day_and_gzips(tmp_path):
+    store = RawStore(tmp_path)
+    d1 = datetime(2026, 12, 28, 15, 0, tzinfo=KST)
+    store.write("H0STCNT0", ns(d1), "0|H0STCNT0|001|a")
+    store.event(ns(d1), "connect", "x")
+    d2 = d1 + timedelta(days=1)
+    store.write("H0STCNT0", ns(d2), "0|H0STCNT0|001|b")
+    store.close()
+    store.join()
+
+    day1 = tmp_path / "20261228"
+    assert not (day1 / "H0STCNT0.txt").exists()
+    with gzip.open(day1 / "H0STCNT0.txt.gz", "rt", encoding="utf-8") as f:
+        assert f.read() == f"{ns(d1)}\t0|H0STCNT0|001|a\n"
+    assert "connect" in (day1 / "events.csv").read_text(encoding="utf-8")
+    assert (tmp_path / "20261229" / "H0STCNT0.txt").read_text(encoding="utf-8").endswith("|b\n")
+
+
+# ---------- end to end against a fake KIS server ----------
+
+class FakeKis:
+    """Acks subscriptions (one fails), sends data + PINGPONG, drops the first connection."""
+
+    def __init__(self, subs, fail):
+        self.subs, self.fail = subs, fail
+        self.connections = 0
+        self.received = []
+
+    async def handler(self, ws):
+        self.connections += 1
+        conn = self.connections
+        for _ in self.subs:
+            msg = json.loads(await ws.recv())
+            self.received.append(msg)
+            inp = msg["body"]["input"]
+            bad = (inp["tr_id"], inp["tr_key"]) == self.fail
+            await ws.send(json.dumps({
+                "header": {"tr_id": inp["tr_id"], "tr_key": inp["tr_key"], "encrypt": "N"},
+                "body": {"rt_cd": "1" if bad else "0", "msg_cd": "OPSP0000",
+                         "msg1": "MAX SUBSCRIBE OVER" if bad else "SUBSCRIBE SUCCESS"}}))
+        await ws.send(f"0|H0STCNT0|001|316670^0900{conn:02d}^5845")
+        await ws.send(json.dumps({"header": {"tr_id": "PINGPONG", "datetime": "20261228090000"}}))
+        await ws.send(f"0|H0STASP0|001|316670^0900{conn:02d}^5850")
+        if conn == 1:
+            await ws.close()
+            return
+        await asyncio.sleep(10)
+
+
+def test_collector_end_to_end_with_reconnect(tmp_path):
+    subs = [("H0STCNT0", "316670"), ("H0STASP0", "316670"), ("H0UPCNT0", "2001")]
+    fake = FakeKis(subs, fail=("H0UPCNT0", "2001"))
+    keys = []
+
+    async def scenario():
+        async with websockets.serve(fake.handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            store = RawStore(tmp_path, compress=False)
+            col = Collector(store, subs, get_key=lambda: keys.append(1) or f"KEY{len(keys)}",
+                            ws_url=f"ws://127.0.0.1:{port}", window=lambda now: True,
+                            max_backoff=0.2)
+            task = asyncio.create_task(col.run())
+            for _ in range(100):  # wait for the second session's data
+                await asyncio.sleep(0.1)
+                if fake.connections >= 2 and len(fake.received) >= 2 * len(subs):
+                    await asyncio.sleep(0.5)
+                    break
+            col.stop.set()
+            await asyncio.wait_for(task, 5)
+            store.close()
+            return col
+
+    col = asyncio.run(scenario())
+    day = next(tmp_path.iterdir())
+    trades = (day / "H0STCNT0.txt").read_text(encoding="utf-8").splitlines()
+    assert [l.split("\t", 1)[1] for l in trades] == ["0|H0STCNT0|001|316670^090001^5845",
+                                                    "0|H0STCNT0|001|316670^090002^5845"]
+    assert all(int(l.split("\t")[0]) > 0 for l in trades)
+    events = (day / "events.csv").read_text(encoding="utf-8")
+    assert events.count(",connect,") == 2
+    assert events.count(",subscribed_all,ok=2 fail=1") == 2
+    assert ",subscribe_fail,H0UPCNT0 2001" in events
+    assert ",disconnect," in events
+    assert keys == [1, 1]  # a new approval key per connection
+    assert fake.received[0]["header"]["approval_key"] == "KEY1"
+    assert fake.received[len(subs)]["header"]["approval_key"] == "KEY2"
+    assert ("H0UPCNT0", "2001") in col.failed
+
+
+# ---------- REST helpers ----------
+
+def test_access_token_cached(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_post(url, body, timeout=10):
+        calls.append(url)
+        exp = (datetime.now(KST) + timedelta(hours=23)).strftime("%Y-%m-%d %H:%M:%S")
+        return {"access_token": "TOKEN", "access_token_token_expired": exp}
+
+    monkeypatch.setattr(kis, "_post_json", fake_post)
+    cred = kis.Credentials("k", "s")
+    path = tmp_path / "token.json"
+    assert kis.get_access_token(cred, path) == "TOKEN"
+    assert kis.get_access_token(cred, path) == "TOKEN"
+    assert len(calls) == 1
+    assert "***" in repr(cred) and "k" not in repr(cred).replace("app_key", "")
+
+
+def test_daily_snapshot_saves_all_and_counts_failures(tmp_path):
+    class FakeClient:
+        def get(self, path, tr_id, params):
+            if tr_id == "FHPST02400000" and params["FID_INPUT_ISCD"] == "152870":
+                raise kis.KisError("boom")
+            return {"rt_cd": "0", "output": {"code": params["FID_INPUT_ISCD"]}}
+
+    now = datetime(2026, 12, 28, 8, 10, tzinfo=KST)
+    etfs = {"316670": "KIWOOM 코스닥150", "152870": "파워 200"}
+    failures = daily_snapshot.snapshot(FakeClient(), tmp_path, etfs, now)
+    files = sorted(p.name for p in (tmp_path / "20261228").iterdir())
+    assert failures == 1
+    assert len(files) == 5
+    saved = json.loads((tmp_path / "20261228" / "component_316670_0810.json").read_text(encoding="utf-8"))
+    assert saved["body"]["output"]["code"] == "316670" and saved["tr_id"] == "FHKST121600C0"
