@@ -3,7 +3,7 @@
     uv run python -m krx.daily_snapshot        # needs KIS_APP_KEY / KIS_APP_SECRET
 
 Output: data/raw/krx/daily/<YYYYMMDD>/<kind>_<code>.json  (raw KIS response body)
-  component_<code>.json  ETF 구성종목시세 (FHKST121600C0)
+  component_<code>.json  ETF 구성종목시세 (FHKST121600C0), all pages merged
   nav_daily_<code>.json  NAV 비교추이(일) (FHPST02440200), last 30 days
   price_<code>.json      ETF/ETN 현재가 (FHPST02400000)
 
@@ -41,6 +41,23 @@ def requests_for(code: str, today: datetime) -> list[tuple[str, str, str, dict]]
     ]
 
 
+def merge_component_pages(pages: list[dict]) -> dict:
+    """First page's body with output2 rows of every page (the API sends 30 rows per page)."""
+    body = dict(pages[0])
+    body["output2"] = [row for page in pages for row in (page.get("output2") or [])]
+    body["pages"] = len(pages)
+    return body
+
+
+def check_component(code: str, name: str, body: dict, pages: int) -> None:
+    expected = (body.get("output1") or {}).get("etf_cnfg_issu_cnt", "")
+    got = len(body["output2"])
+    if expected.isdigit() and int(expected) != got:
+        log.warning("%s %s: %d constituents in %d page(s), output1 says %s", code, name, got, pages, expected)
+    else:
+        log.info("%s %s: %d constituents in %d page(s)", code, name, got, pages)
+
+
 def snapshot(client, root: Path, etfs: dict[str, str], now: datetime) -> int:
     """Save every response; returns the number of failures."""
     folder = root / now.strftime("%Y%m%d")
@@ -50,7 +67,12 @@ def snapshot(client, root: Path, etfs: dict[str, str], now: datetime) -> int:
     for code, name in etfs.items():
         for kind, path, tr_id, params in requests_for(code, now):
             try:
-                body = client.get(path, tr_id, params)
+                if kind == "component":
+                    pages = client.get_pages(path, tr_id, params)
+                    body = merge_component_pages(pages)
+                    check_component(code, name, body, len(pages))
+                else:
+                    body = client.get(path, tr_id, params)
             except Exception as e:
                 failures += 1
                 log.error("%s %s %s: %s", code, name, kind, e)

@@ -126,6 +126,22 @@ class RestClient:
         self._last = 0.0
 
     def get(self, path: str, tr_id: str, params: dict, retries: int = 3) -> dict:
+        return self._get(path, tr_id, params, "", retries)[0]
+
+    def get_pages(self, path: str, tr_id: str, params: dict, max_pages: int = 20) -> list[dict]:
+        """All pages of a paged response (KIS: response header tr_cont F/M = more,
+        request the next page with tr_cont N)."""
+        pages, tr_cont = [], ""
+        for _ in range(max_pages):
+            body, more = self._get(path, tr_id, params, tr_cont)
+            pages.append(body)
+            if not more:
+                return pages
+            tr_cont = "N"
+        raise KisError(f"{path} {tr_id}: more than {max_pages} pages")
+
+    def _get(self, path: str, tr_id: str, params: dict, tr_cont: str,
+             retries: int = 3) -> tuple[dict, bool]:
         headers = {
             "Content-Type": "application/json",
             "authorization": f"Bearer {self.token}",
@@ -133,7 +149,7 @@ class RestClient:
             "appsecret": self.cred.app_secret,
             "tr_id": tr_id,
             "custtype": "P",
-            "tr_cont": "",
+            "tr_cont": tr_cont,
             "User-Agent": USER_AGENT,
         }
         for attempt in range(retries + 1):
@@ -144,7 +160,7 @@ class RestClient:
             res = requests.get(f"{self.base_url}{path}", headers=headers, params=params, timeout=10)
             body = res.json() if res.headers.get("content-type", "").startswith("application/json") else {}
             if res.status_code == 200 and body.get("rt_cd") == "0":
-                return body
+                return body, res.headers.get("tr_cont", "") in ("F", "M")
             msg_cd = body.get("msg_cd", "")
             if msg_cd == "EGW00201" and attempt < retries:  # 초당 거래건수 초과
                 time.sleep(1.0)

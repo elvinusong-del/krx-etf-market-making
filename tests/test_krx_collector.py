@@ -182,6 +182,12 @@ def test_daily_snapshot_saves_all_and_counts_failures(tmp_path):
                 raise kis.KisError("boom")
             return {"rt_cd": "0", "output": {"code": params["FID_INPUT_ISCD"]}}
 
+        def get_pages(self, path, tr_id, params):
+            code = params["FID_INPUT_ISCD"]
+            head = {"rt_cd": "0", "output1": {"code": code, "etf_cnfg_issu_cnt": "35"}}
+            return [{**head, "output2": [{"i": i} for i in range(30)]},
+                    {**head, "output2": [{"i": i} for i in range(30, 35)]}]
+
     now = datetime(2026, 12, 28, 8, 10, tzinfo=KST)
     etfs = {"316670": "KIWOOM 코스닥150", "152870": "파워 200"}
     failures = daily_snapshot.snapshot(FakeClient(), tmp_path, etfs, now)
@@ -189,4 +195,29 @@ def test_daily_snapshot_saves_all_and_counts_failures(tmp_path):
     assert failures == 1
     assert len(files) == 5
     saved = json.loads((tmp_path / "20261228" / "component_316670_0810.json").read_text(encoding="utf-8"))
-    assert saved["body"]["output"]["code"] == "316670" and saved["tr_id"] == "FHKST121600C0"
+    assert saved["tr_id"] == "FHKST121600C0" and saved["body"]["output1"]["code"] == "316670"
+    assert [r["i"] for r in saved["body"]["output2"]] == list(range(35)) and saved["body"]["pages"] == 2
+
+
+def test_rest_get_pages_follows_tr_cont(monkeypatch):
+    sent = []
+
+    class Res:
+        def __init__(self, cont, rows):
+            self.status_code, self.headers = 200, {"content-type": "application/json", "tr_cont": cont}
+            self._body = {"rt_cd": "0", "output2": rows}
+
+        def json(self):
+            return self._body
+
+    replies = [Res("F", [1, 2]), Res("M", [3]), Res("D", [4])]
+
+    def fake_get(url, headers, params, timeout):
+        sent.append(headers["tr_cont"])
+        return replies.pop(0)
+
+    monkeypatch.setattr(kis.requests, "get", fake_get)
+    client = kis.RestClient(kis.Credentials("k", "s"), "T", min_interval=0)
+    pages = client.get_pages("/p", "TR", {})
+    assert sent == ["", "N", "N"]
+    assert [p["output2"] for p in pages] == [[1, 2], [3], [4]]
