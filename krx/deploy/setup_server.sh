@@ -32,7 +32,15 @@ EOF
   echo "   created (empty). Fill in KIS_APP_KEY / KIS_APP_SECRET, then run this script again."
 fi
 
-echo "== 5. systemd"
+echo "== 5. keep package upgrades from restarting the collector (needrestart)"
+# 2026-12-25: a libc6 security upgrade made needrestart restart services on this server.
+if [ -d /etc/needrestart/conf.d ]; then
+  echo '$nrconf{override_rc}{qr(^krx-collector\.service$)} = 0;' \
+    | sudo tee /etc/needrestart/conf.d/90-krx-collector.conf >/dev/null
+  sudo perl -c /etc/needrestart/conf.d/90-krx-collector.conf
+fi
+
+echo "== 6. systemd"
 sudo cp krx/deploy/krx-collector.service krx/deploy/krx-daily-snapshot.service \
         krx/deploy/krx-daily-snapshot.timer /etc/systemd/system/
 sudo systemctl daemon-reload
