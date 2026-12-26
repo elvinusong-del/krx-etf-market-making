@@ -4,14 +4,20 @@
 
 Output (one folder per KST trading day):
 
-    data/raw/krx/ws/<YYYYMMDD>/<tr_id>.txt   lines: "<recv_ns>\\t<raw message>"
+    data/raw/krx/ws/<YYYYMMDD>/<tr_id>.txt   lines: "<recv_ns>\\t<conn>\\t<seq>\\t<raw message>"
     data/raw/krx/ws/<YYYYMMDD>/events.csv    connect / disconnect / subscribe results
 
 - Raw messages are stored unchanged; parsing into Nautilus types happens later.
 - recv_ns is this machine's UTC receive time in ns (KIS time fields are coarse and
   the NAV feed has none).
+- conn is the connection number within the day (1, 2, ...; continues after a process
+  restart). seq counts stored messages within one connection (1, 2, ...) across all tr_id
+  files: it restores the arrival order between files, and a gap means a line was lost on
+  our side. It cannot show messages that KIS never sent.
 - Disconnected spans are the gaps between "disconnect" and the next "subscribed_all"
   event; backtests must skip them.
+- The subscription list is rebuilt on every connection, so index futures roll to the next
+  contract on the first connection after expiry (codes are in the "subscribe_ok" events).
 - After a reconnect the order book is rebuilt from fresh messages only.
 - Outside the collection window (weekdays 08:00-18:10 KST) the socket is closed.
 """
@@ -104,13 +110,20 @@ class RawStore:
             t.start()
             self._threads.append(t)
 
-    def write(self, tr_id: str, ns: int, raw: str) -> None:
+    def next_conn(self, ns: int) -> int:
+        """Next connection number of the day, from the "connect" events already on disk."""
+        self._roll(ns)
+        self.events_file.flush()
+        with open(self.root / self.day / "events.csv", newline="", encoding="utf-8") as f:
+            return 1 + sum(row["event"] == "connect" for row in csv.DictReader(f))
+
+    def write(self, tr_id: str, ns: int, conn: int, seq: int, raw: str) -> None:
         self._roll(ns)
         f = self.files.get(tr_id)
         if f is None:
             f = open(self.root / self.day / f"{tr_id}.txt", "a", encoding="utf-8")
             self.files[tr_id] = f
-        f.write(f"{ns}\t{raw}\n")
+        f.write(f"{ns}\t{conn}\t{seq}\t{raw}\n")
 
     def event(self, ns: int, name: str, detail: str = "") -> None:
         self._roll(ns)
@@ -158,18 +171,21 @@ def classify(raw: str) -> tuple[str, str]:
 
 
 class Collector:
-    def __init__(self, store: RawStore, subs: list[tuple[str, str]],
+    def __init__(self, store: RawStore, get_subs: Callable[[], list[tuple[str, str]]],
                  get_key: Callable[[], str], ws_url: str = kis.WS_URL,
                  clock: Callable[[], datetime] = lambda: datetime.now(kis.KST),
                  window: Callable[[datetime], bool] = in_window,
                  max_backoff: float = 60.0):
         self.store = store
-        self.subs = subs
+        self.get_subs = get_subs
+        self.subs: list[tuple[str, str]] = []
         self.get_key = get_key
         self.ws_url = ws_url
         self.clock = clock
         self.window = window
         self.max_backoff = max_backoff
+        self.conn = 0  # connection number within the day
+        self.seq = 0  # stored messages in this connection
         self.stop = asyncio.Event()
         self.pending: set[tuple[str, str]] = set()
         self.failed: dict[tuple[str, str], str] = {}
@@ -204,9 +220,13 @@ class Collector:
             pass
 
     async def _session(self) -> None:
+        self.subs = self.get_subs()
         key = await asyncio.to_thread(self.get_key)
         async with websockets.connect(self.ws_url, max_size=None, open_timeout=15) as ws:
-            self.store.event(time.time_ns(), "connect", self.ws_url)
+            now_ns = time.time_ns()
+            self.conn = self.store.next_conn(now_ns)
+            self.seq = 0
+            self.store.event(now_ns, "connect", f"conn={self.conn} {self.ws_url}")
             self.pending = set(self.subs)
             self.failed = {}
             sub_task = asyncio.create_task(self._subscribe(ws, key))
@@ -234,16 +254,20 @@ class Collector:
             await ws.send(subscribe_message(key, tr_id, tr_key))
             await asyncio.sleep(SUBSCRIBE_GAP)
 
+    def _store(self, tr_id: str, ns: int, raw: str) -> None:
+        self.seq += 1
+        self.store.write(tr_id, ns, self.conn, self.seq, raw)
+
     async def _handle(self, ws, raw: str | bytes) -> None:
         ns = time.time_ns()
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8", errors="replace")
         kind, tr_id = classify(raw)
         if kind == "data":
-            self.store.write(tr_id, ns, raw)
+            self._store(tr_id, ns, raw)
             return
         if kind == "bad":
-            self.store.write("UNKNOWN", ns, raw)
+            self._store("UNKNOWN", ns, raw)
             return
         msg = json.loads(raw)
         if tr_id == "PINGPONG":
@@ -275,11 +299,11 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     cred = kis.Credentials.from_env()
-    subs = universe.subscriptions()
+    get_subs = lambda: universe.subscriptions(datetime.now(kis.KST).date())
     store = RawStore(args.root)
     window = (lambda now: True) if args.always else in_window
-    col = Collector(store, subs, lambda: kis.get_approval_key(cred), window=window)
-    log.info("subscriptions: %d -> %s", len(subs), args.root)
+    col = Collector(store, get_subs, lambda: kis.get_approval_key(cred), window=window)
+    log.info("subscriptions: %d -> %s", len(get_subs()), args.root)
 
     async def runner():
         if args.minutes:

@@ -2,7 +2,7 @@ import asyncio
 import gzip
 import json
 import sys
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -19,12 +19,32 @@ KST = kis.KST
 # ---------- universe ----------
 
 def test_subscriptions_fit_kis_limit():
-    subs = universe.subscriptions()
+    subs = universe.subscriptions(date(2027, 1, 4))
+    assert len(subs) == 39
     assert len(subs) <= universe.SUBSCRIPTION_LIMIT - universe.RESERVED
     assert len(set(subs)) == len(subs)
     assert len(universe.TARGETS) == 6
     for code in universe.TARGETS:  # every target has book + trades
         assert (universe.TR_BOOK, code) in subs and (universe.TR_TRADE, code) in subs
+
+
+def test_subscriptions_include_front_futures():
+    subs = universe.subscriptions(date(2027, 1, 4))
+    for code in ("A01703", "A06703"):  # codes as listed in the KIS master file
+        assert ("H0IFASP0", code) in subs and ("H0IFCNT0", code) in subs
+
+
+@pytest.mark.parametrize("day, codes", [
+    (date(2026, 12, 10), ["A01612", "A06612"]),  # expiry day (2nd Thursday): still front
+    (date(2026, 12, 11), ["A01703", "A06703"]),  # next day, across the year end
+    (date(2027, 3, 11), ["A01703", "A06703"]),
+    (date(2027, 3, 12), ["A01706", "A06706"]),
+    (date(2027, 4, 1), ["A01706", "A06706"]),
+    (date(2027, 9, 10), ["A01712", "A06712"]),  # two-digit month
+    (date(2028, 6, 8), ["A01806", "A06806"]),  # month starting on a Thursday
+])
+def test_front_futures_roll(day, codes):
+    assert list(universe.front_futures(day)) == codes
 
 
 # ---------- window ----------
@@ -70,19 +90,33 @@ def ns(dt: datetime) -> int:
 def test_raw_store_rolls_day_and_gzips(tmp_path):
     store = RawStore(tmp_path)
     d1 = datetime(2026, 12, 28, 15, 0, tzinfo=KST)
-    store.write("H0STCNT0", ns(d1), "0|H0STCNT0|001|a")
+    store.write("H0STCNT0", ns(d1), 1, 1, "0|H0STCNT0|001|a")
     store.event(ns(d1), "connect", "x")
     d2 = d1 + timedelta(days=1)
-    store.write("H0STCNT0", ns(d2), "0|H0STCNT0|001|b")
+    store.write("H0STCNT0", ns(d2), 1, 1, "0|H0STCNT0|001|b")
     store.close()
     store.join()
 
     day1 = tmp_path / "20261228"
     assert not (day1 / "H0STCNT0.txt").exists()
     with gzip.open(day1 / "H0STCNT0.txt.gz", "rt", encoding="utf-8") as f:
-        assert f.read() == f"{ns(d1)}\t0|H0STCNT0|001|a\n"
+        assert f.read() == f"{ns(d1)}\t1\t1\t0|H0STCNT0|001|a\n"
     assert "connect" in (day1 / "events.csv").read_text(encoding="utf-8")
     assert (tmp_path / "20261229" / "H0STCNT0.txt").read_text(encoding="utf-8").endswith("|b\n")
+
+
+def test_conn_number_continues_after_restart(tmp_path):
+    t = ns(datetime(2026, 12, 28, 9, 0, tzinfo=KST))
+    store = RawStore(tmp_path, compress=False)
+    assert store.next_conn(t) == 1
+    store.event(t, "connect", "conn=1")
+    store.event(t, "disconnect", "closed")
+    assert store.next_conn(t) == 2
+    store.close()
+    restarted = RawStore(tmp_path, compress=False)  # new process, same day
+    assert restarted.next_conn(t) == 2
+    assert restarted.next_conn(t + 24 * 3600 * 10**9) == 1  # next day starts over
+    restarted.close()
 
 
 # ---------- end to end against a fake KIS server ----------
@@ -120,12 +154,17 @@ def test_collector_end_to_end_with_reconnect(tmp_path):
     subs = [("H0STCNT0", "316670"), ("H0STASP0", "316670"), ("H0UPCNT0", "2001")]
     fake = FakeKis(subs, fail=("H0UPCNT0", "2001"))
     keys = []
+    resolved = []
+
+    def get_subs():
+        resolved.append(1)
+        return subs
 
     async def scenario():
         async with websockets.serve(fake.handler, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
             store = RawStore(tmp_path, compress=False)
-            col = Collector(store, subs, get_key=lambda: keys.append(1) or f"KEY{len(keys)}",
+            col = Collector(store, get_subs, get_key=lambda: keys.append(1) or f"KEY{len(keys)}",
                             ws_url=f"ws://127.0.0.1:{port}", window=lambda now: True,
                             max_backoff=0.2)
             task = asyncio.create_task(col.run())
@@ -142,14 +181,18 @@ def test_collector_end_to_end_with_reconnect(tmp_path):
     col = asyncio.run(scenario())
     day = next(tmp_path.iterdir())
     trades = (day / "H0STCNT0.txt").read_text(encoding="utf-8").splitlines()
-    assert [l.split("\t", 1)[1] for l in trades] == ["0|H0STCNT0|001|316670^090001^5845",
-                                                    "0|H0STCNT0|001|316670^090002^5845"]
+    assert [l.split("\t", 1)[1] for l in trades] == ["1\t1\t0|H0STCNT0|001|316670^090001^5845",
+                                                    "2\t1\t0|H0STCNT0|001|316670^090002^5845"]
+    books = (day / "H0STASP0.txt").read_text(encoding="utf-8").splitlines()
+    # seq is shared across files; the first connection drops right away, so check the second
+    assert books[-1].split("\t")[1:3] == ["2", "2"]
     assert all(int(l.split("\t")[0]) > 0 for l in trades)
     events = (day / "events.csv").read_text(encoding="utf-8")
     assert events.count(",connect,") == 2
     assert events.count(",subscribed_all,ok=2 fail=1") == 2
     assert ",subscribe_fail,H0UPCNT0 2001" in events
     assert ",disconnect," in events
+    assert resolved == [1, 1]  # contract codes are resolved again per connection
     assert keys == [1, 1]  # a new approval key per connection
     assert fake.received[0]["header"]["approval_key"] == "KEY1"
     assert fake.received[len(subs)]["header"]["approval_key"] == "KEY2"
