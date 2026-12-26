@@ -20,11 +20,11 @@ KST = kis.KST
 
 def test_subscriptions_fit_kis_limit():
     subs = universe.subscriptions(date(2027, 1, 4))
-    assert len(subs) == 39
+    assert len(subs) == 40
     assert len(subs) <= universe.SUBSCRIPTION_LIMIT - universe.RESERVED
     assert len(set(subs)) == len(subs)
-    assert len(universe.TARGETS) == 6
-    for code in universe.TARGETS:  # every target has book + trades
+    assert not set(universe.LIQUID) & set(universe.WIDE)
+    for code in universe.daily_etfs():  # every ETF has book + trades
         assert (universe.TR_BOOK, code) in subs and (universe.TR_TRADE, code) in subs
 
 

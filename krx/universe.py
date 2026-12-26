@@ -8,22 +8,27 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-# Market-making targets (6). Prices/volumes at selection: one trading day, 2026-12.
-TARGETS: dict[str, str] = {
-    "316670": "KIWOOM 코스닥150",  # ~5,845 KRW, tick 0.086%
-    "354500": "ACE 코스닥150",  # ~11,800 KRW, tick 0.042%
-    "270810": "RISE 코스닥150",  # ~11,700 KRW, tick 0.043%
-    "304770": "HANARO 코스닥150",  # ~11,700 KRW, tick 0.043%
-    "295040": "SOL 200TR",  # ~30,700 KRW, tick 0.016%
-    "152870": "파워 200",  # ~82,000 KRW, tick 0.006%, wide-spread hypothesis
+# Two groups are collected (2026-12-27) because the targets are not final: which group fits
+# is decided from real quotes. Notes: price level, tick in bp (5 KRW / price).
+
+# Group 1: narrow spread, heavy trading. Also the reference ETFs for checking S.
+LIQUID: dict[str, str] = {
+    "069500": "KODEX 200",  # ~81,000 KRW, 0.6 bp
+    "102110": "TIGER 200",  # ~81,000 KRW, 0.6 bp
+    "278530": "KODEX 200TR",  # ~29,000 KRW, 1.7 bp
+    "229200": "KODEX 코스닥150",  # ~11,700 KRW, 4.3 bp
+    "232080": "TIGER 코스닥150",  # ~12,000 KRW, 4.1 bp
 }
 
-# Liquid ETFs on the same index: fair-value cross-check and comparison.
-REFERENCES: dict[str, str] = {
-    "069500": "KODEX 200",
-    "229200": "KODEX 코스닥150",
-    "278530": "KODEX 200TR",
-    "232080": "TIGER 코스닥150",
+# Group 2: wider spread (estimated from 1-minute prices, 2026-12-17..24), less trading.
+WIDE: dict[str, str] = {
+    "354500": "ACE 코스닥150",  # ~12,000 KRW, 4.1 bp
+    "270810": "RISE 코스닥150",  # ~11,900 KRW, 4.2 bp
+    "316670": "KIWOOM 코스닥150",  # ~6,000 KRW, 8.4 bp
+    "304770": "HANARO 코스닥150",  # ~12,000 KRW, 4.2 bp
+    "450910": "SOL 코스닥150",  # ~11,700 KRW, 4.3 bp
+    "310960": "TIGER 200TR",  # ~47,000 KRW, 1.1 bp
+    "295040": "SOL 200TR",  # ~30,000 KRW, 1.7 bp
 }
 
 # KIS index codes (idxcode.mst: market digit + 4-digit code; tr_key is the 4 digits).
@@ -33,7 +38,7 @@ INDICES: dict[str, str] = {
     "2035": "KOSPI200 TR",
 }
 
-# Index futures: fair value S of the targets is estimated from the front contract.
+# Index futures: fair value S of the ETFs is estimated from the front contract.
 # Short code = product prefix + last digit of the year + month, e.g. A01703 = KOSPI200
 # 2027-03 (KIS master file fo_idx_code_mts.mst, checked 2026-12-26).
 FUTURES: dict[str, str] = {
@@ -82,14 +87,13 @@ def subscriptions(today: date) -> list[tuple[str, str]]:
     `today` (KST) selects the front futures contracts.
     """
     subs: list[tuple[str, str]] = []
-    etfs = list(REFERENCES) + list(TARGETS)
-    for code in etfs:
+    for code in daily_etfs():
         subs.append((TR_BOOK, code))
         subs.append((TR_TRADE, code))
     for code in front_futures(today):
         subs.append((TR_FUT_BOOK, code))
         subs.append((TR_FUT_TRADE, code))
-    for code in etfs:
+    for code in WIDE:  # iNAV is only a check on S; no slots left for the liquid group
         subs.append((TR_NAV, code))
     for code in INDICES:
         subs.append((TR_INDEX, code))
@@ -104,5 +108,5 @@ def subscriptions(today: date) -> list[tuple[str, str]]:
 
 
 def daily_etfs() -> dict[str, str]:
-    """ETFs whose PDF / NAV history are saved once a day."""
-    return {**REFERENCES, **TARGETS}
+    """All collected ETFs; their PDF / NAV history are also saved once a day."""
+    return {**LIQUID, **WIDE}
