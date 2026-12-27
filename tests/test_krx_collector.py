@@ -20,7 +20,7 @@ KST = kis.KST
 
 def test_subscriptions_fit_kis_limit():
     subs = universe.subscriptions(date(2027, 1, 4))
-    assert len(subs) == 40
+    assert len(subs) == 35
     assert len(subs) <= universe.SUBSCRIPTION_LIMIT - universe.RESERVED
     assert len(set(subs)) == len(subs)
     assert not set(universe.LIQUID) & set(universe.WIDE)

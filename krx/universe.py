@@ -9,13 +9,13 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 # Two groups are collected (2026-12-27) because the targets are not final: which group fits
-# is decided from real quotes. Notes: price level, tick in bp (5 KRW / price).
+# is decided from real quotes. Total-return (TR) ETFs are left out to keep S simple. Notes: price level, tick in bp (5 KRW / price).
 
-# Group 1: narrow spread, heavy trading. Also the reference ETFs for checking S.
+# Group 1: narrow spread, heavy trading. Fair value S of the other ETFs is estimated from
+# the most traded ETF of each index: KODEX 200 and KODEX 코스닥150.
 LIQUID: dict[str, str] = {
     "069500": "KODEX 200",  # ~81,000 KRW, 0.6 bp
     "102110": "TIGER 200",  # ~81,000 KRW, 0.6 bp
-    "278530": "KODEX 200TR",  # ~29,000 KRW, 1.7 bp
     "229200": "KODEX 코스닥150",  # ~11,700 KRW, 4.3 bp
     "232080": "TIGER 코스닥150",  # ~12,000 KRW, 4.1 bp
 }
@@ -27,18 +27,15 @@ WIDE: dict[str, str] = {
     "316670": "KIWOOM 코스닥150",  # ~6,000 KRW, 8.4 bp
     "304770": "HANARO 코스닥150",  # ~12,000 KRW, 4.2 bp
     "450910": "SOL 코스닥150",  # ~11,700 KRW, 4.3 bp
-    "310960": "TIGER 200TR",  # ~47,000 KRW, 1.1 bp
-    "295040": "SOL 200TR",  # ~30,000 KRW, 1.7 bp
 }
 
 # KIS index codes (idxcode.mst: market digit + 4-digit code; tr_key is the 4 digits).
 INDICES: dict[str, str] = {
     "2001": "KOSPI200",
     "3003": "KOSDAQ150",
-    "2035": "KOSPI200 TR",
 }
 
-# Index futures: fair value S of the ETFs is estimated from the front contract.
+# Index futures (front contract): compared with the lead ETF as the basis of fair value S.
 # Short code = product prefix + last digit of the year + month, e.g. A01703 = KOSPI200
 # 2027-03 (KIS master file fo_idx_code_mts.mst, checked 2026-12-26).
 FUTURES: dict[str, str] = {
@@ -93,7 +90,7 @@ def subscriptions(today: date) -> list[tuple[str, str]]:
     for code in front_futures(today):
         subs.append((TR_FUT_BOOK, code))
         subs.append((TR_FUT_TRADE, code))
-    for code in WIDE:  # iNAV is only a check on S; no slots left for the liquid group
+    for code in daily_etfs():
         subs.append((TR_NAV, code))
     for code in INDICES:
         subs.append((TR_INDEX, code))
