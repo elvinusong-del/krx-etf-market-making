@@ -199,6 +199,69 @@ def test_collector_end_to_end_with_reconnect(tmp_path):
     assert ("H0UPCNT0", "2001") in col.failed
 
 
+class ScriptedKis:
+    """First connection: one registration fails once, then data stops. Second: normal."""
+
+    def __init__(self):
+        self.connections = 0
+        self.failed_once = False
+        self.received = []
+
+    async def handler(self, ws):
+        self.connections += 1
+        async for text in ws:
+            inp = json.loads(text)["body"]["input"]
+            self.received.append((self.connections, inp["tr_id"]))
+            bad = inp["tr_id"] == "H0IFCNT0" and not self.failed_once
+            self.failed_once = self.failed_once or bad
+            await ws.send(json.dumps({"header": {"tr_id": inp["tr_id"], "tr_key": inp["tr_key"]},
+                                      "body": {"rt_cd": "1" if bad else "0", "msg_cd": "X", "msg1": "X"}}))
+            await ws.send("0|H0STCNT0|001|354500^100000^11900")
+
+
+def run_scripted(tmp_path, clock, seconds):
+    fake = ScriptedKis()
+
+    async def scenario():
+        async with websockets.serve(fake.handler, "127.0.0.1", 0) as server:
+            store = RawStore(tmp_path, compress=False)
+            col = Collector(store, lambda: [("H0STCNT0", "354500"), ("H0IFCNT0", "A06703")],
+                            get_key=lambda: "KEY", ws_url=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}",
+                            window=lambda now: True, clock=lambda: clock, max_backoff=0.2,
+                            retry_after=0.5, stale_after=2.0)
+            task = asyncio.create_task(col.run())
+            await asyncio.sleep(seconds)
+            col.stop.set()
+            await asyncio.wait_for(task, 5)
+            store.close()
+
+    asyncio.run(scenario())
+    return fake, (next(tmp_path.iterdir()) / "events.csv").read_text(encoding="utf-8")
+
+
+def test_failed_registration_is_retried_and_silent_feed_reconnects(tmp_path):
+    fake, events = run_scripted(tmp_path, datetime(2026, 12, 29, 10, 0, tzinfo=KST), 7.5)
+    assert fake.received[:3] == [(1, "H0STCNT0"), (1, "H0IFCNT0"), (1, "H0IFCNT0")]  # only the failed one again
+    assert "subscribed_all,ok=1 fail=1" in events and "subscribed_all,ok=2 fail=0" in events
+    assert "StaleFeed" in events and fake.connections >= 2
+
+
+def test_silence_outside_trading_does_not_reconnect(tmp_path):
+    fake, events = run_scripted(tmp_path, datetime(2026, 12, 29, 16, 0, tzinfo=KST), 4.5)
+    assert "StaleFeed" not in events and fake.connections == 1
+
+
+def test_leftover_days_are_compressed_after_restart(tmp_path):
+    old = tmp_path / "20261228"
+    old.mkdir()
+    (old / "H0STCNT0.txt").write_text("1\t1\t1\tx\n", encoding="utf-8")
+    store = RawStore(tmp_path)
+    store.event(ns(datetime(2026, 12, 29, 8, 0, tzinfo=KST)), "connect", "conn=1")
+    store.close()
+    store.join()
+    assert [p.name for p in old.iterdir()] == ["H0STCNT0.txt.gz"]
+
+
 # ---------- REST helpers ----------
 
 def test_access_token_cached(tmp_path, monkeypatch):

@@ -14,8 +14,11 @@ Output (one folder per KST trading day):
   restart). seq counts stored messages within one connection (1, 2, ...) across all tr_id
   files: it restores the arrival order between files, and a gap means a line was lost on
   our side. It cannot show messages that KIS never sent.
-- Disconnected spans are the gaps between "disconnect" and the next "subscribed_all"
-  event; backtests must skip them.
+- Disconnected spans run from the last message of one conn to the "subscribed_all" event of
+  the next one; backtests must skip them. (A killed process leaves no "disconnect" event.)
+- Registrations that fail or get no answer are sent again every minute.
+- If data stops for a minute during continuous trading, the collector reconnects
+  ("disconnect" event with StaleFeed).
 - The subscription list is rebuilt on every connection, so index futures roll to the next
   contract on the first connection after expiry (codes are in the "subscribe_ok" events).
 - After a reconnect the order book is rebuilt from fresh messages only.
@@ -46,6 +49,9 @@ log = logging.getLogger("krx.collector")
 DEFAULT_ROOT = Path(__file__).resolve().parents[1] / "data" / "raw" / "krx" / "ws"
 WINDOW_START = dtime(8, 0)  # pre-open auction starts 08:30
 WINDOW_END = dtime(18, 10)  # after-hours single price ends 18:00
+TRADING_START, TRADING_END = dtime(9, 0, 30), dtime(15, 20)  # continuous trading
+RETRY_AFTER = 60.0  # seconds before failed or unanswered registrations are sent again
+STALE_AFTER = 60.0  # seconds without any data during continuous trading
 SUBSCRIBE_GAP = 0.06  # seconds between subscribe messages (official sample: 0.05 s)
 
 
@@ -55,6 +61,10 @@ def kst(ns: int) -> datetime:
 
 def in_window(now: datetime) -> bool:
     return now.weekday() < 5 and WINDOW_START <= now.time() < WINDOW_END
+
+
+def in_trading(now: datetime) -> bool:
+    return now.weekday() < 5 and TRADING_START <= now.time() < TRADING_END
 
 
 def seconds_to_window(now: datetime) -> float:
@@ -79,6 +89,10 @@ def subscribe_message(approval_key: str, tr_id: str, tr_key: str, tr_type: str =
     })
 
 
+class StaleFeed(RuntimeError):
+    """The connection is open but data stopped arriving."""
+
+
 class RawStore:
     """Appends raw lines per KST day and tr_id; gzips finished days."""
 
@@ -95,7 +109,6 @@ class RawStore:
         day = kst(ns).strftime("%Y%m%d")
         if day == self.day:
             return
-        old = self.day
         self.close()
         self.day = day
         d = self.root / day
@@ -105,8 +118,9 @@ class RawStore:
         self.events = csv.writer(self.events_file)
         if new:
             self.events.writerow(["recv_ns", "kst", "event", "detail"])
-        if old and self.compress:
-            t = threading.Thread(target=gzip_day, args=(self.root / old,), daemon=True)
+        if self.compress:  # also days left uncompressed by a restart between two days
+            done = [p for p in self.root.iterdir() if p.is_dir() and p.name < day and any(p.glob("*.txt"))]
+            t = threading.Thread(target=lambda: [gzip_day(p) for p in done], daemon=True)
             t.start()
             self._threads.append(t)
 
@@ -175,7 +189,8 @@ class Collector:
                  get_key: Callable[[], str], ws_url: str = kis.WS_URL,
                  clock: Callable[[], datetime] = lambda: datetime.now(kis.KST),
                  window: Callable[[datetime], bool] = in_window,
-                 max_backoff: float = 60.0):
+                 max_backoff: float = 60.0, retry_after: float = RETRY_AFTER,
+                 stale_after: float = STALE_AFTER):
         self.store = store
         self.get_subs = get_subs
         self.subs: list[tuple[str, str]] = []
@@ -184,6 +199,9 @@ class Collector:
         self.clock = clock
         self.window = window
         self.max_backoff = max_backoff
+        self.retry_after = retry_after
+        self.stale_after = stale_after
+        self.last_data: float | None = None  # monotonic time of the last data message
         self.conn = 0  # connection number within the day
         self.seq = 0  # stored messages in this connection
         self.stop = asyncio.Event()
@@ -229,8 +247,9 @@ class Collector:
             self.store.event(now_ns, "connect", f"conn={self.conn} {self.ws_url}")
             self.pending = set(self.subs)
             self.failed = {}
-            sub_task = asyncio.create_task(self._subscribe(ws, key))
-            last_flush = time.monotonic()
+            self.last_data = None
+            sub_task = asyncio.create_task(self._subscribe(ws, key, self.subs))
+            last_flush = last_subscribe = time.monotonic()
             try:
                 while not self.stop.is_set():
                     if not self.window(self.clock()):
@@ -245,16 +264,29 @@ class Collector:
                     if time.monotonic() - last_flush >= 1.0:
                         self.store.flush()
                         last_flush = time.monotonic()
+                    # Only after data was seen, so a holiday does not cause reconnects all day.
+                    if self.last_data is None or not in_trading(self.clock()):
+                        self.last_data = None
+                    elif time.monotonic() - self.last_data > self.stale_after:
+                        raise StaleFeed(f"no data for {self.stale_after:.0f}s")
+                    missing = [s for s in self.subs if s in self.pending or s in self.failed]
+                    if missing and time.monotonic() - last_subscribe > self.retry_after:
+                        last_subscribe = time.monotonic()
+                        self.store.event(time.time_ns(), "subscribe_retry", f"{len(missing)} registrations")
+                        self.pending = set(missing)
+                        self.failed = {}
+                        sub_task = asyncio.create_task(self._subscribe(ws, key, missing))
             finally:
                 sub_task.cancel()
                 self.store.flush()
 
-    async def _subscribe(self, ws, key: str) -> None:
-        for tr_id, tr_key in self.subs:
+    async def _subscribe(self, ws, key: str, subs: list[tuple[str, str]]) -> None:
+        for tr_id, tr_key in subs:
             await ws.send(subscribe_message(key, tr_id, tr_key))
             await asyncio.sleep(SUBSCRIBE_GAP)
 
     def _store(self, tr_id: str, ns: int, raw: str) -> None:
+        self.last_data = time.monotonic()
         self.seq += 1
         self.store.write(tr_id, ns, self.conn, self.seq, raw)
 
