@@ -8,29 +8,29 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-# Two groups are collected (2026-12-27) because the targets are not final: which group fits
-# is decided from real quotes. Total-return (TR) ETFs are left out to keep S simple. Notes: price level, tick in bp (5 KRW / price).
-
-# Group 1: narrow spread, heavy trading. Fair value S of the other ETFs is estimated from
-# the most traded ETF of each index: KODEX 200 and KODEX 코스닥150.
-LIQUID: dict[str, str] = {
-    "069500": "KODEX 200",  # ~81,000 KRW, 0.6 bp
-    "102110": "TIGER 200",  # ~81,000 KRW, 0.6 bp
-    "229200": "KODEX 코스닥150",  # ~11,700 KRW, 4.3 bp
-    "232080": "TIGER 코스닥150",  # ~12,000 KRW, 4.1 bp
+# Chosen from real quotes (spread_survey, 2026-12-28): mean spread, traded value of that day.
+# Targets have a spread wider than the round-trip fee (2.9 bp) and a fair value that can be
+# estimated from a reference.
+TARGETS: dict[str, str] = {
+    "226490": "KODEX 코스피",  # 8.4 ticks, 7.8 bp, 7.3bn KRW
+    "277630": "TIGER 코스피",  # 10.4 ticks, 9.6 bp, 6.4bn KRW
+    "105190": "ACE 200",  # 6.4 ticks, 4.0 bp, 26.0bn KRW
+    "354500": "ACE 코스닥150",  # 3.5 ticks, 14.5 bp, 0.8bn KRW
+    "270810": "RISE 코스닥150",  # 2.7 ticks, 11.4 bp, 2.8bn KRW
+    "450910": "SOL 코스닥150",  # 2.8 ticks, 12.2 bp, 5.1bn KRW (0.1-0.3bn on most days)
 }
 
-# Group 2: wider spread (estimated from 1-minute prices, 2026-12-17..24), less trading.
-WIDE: dict[str, str] = {
-    "354500": "ACE 코스닥150",  # ~12,000 KRW, 4.1 bp
-    "270810": "RISE 코스닥150",  # ~11,900 KRW, 4.2 bp
-    "316670": "KIWOOM 코스닥150",  # ~6,000 KRW, 8.4 bp
-    "304770": "HANARO 코스닥150",  # ~12,000 KRW, 4.2 bp
-    "450910": "SOL 코스닥150",  # ~11,700 KRW, 4.3 bp
+# The most traded ETFs of each index: KODEX is the basis of fair value S, TIGER a comparison.
+REFERENCES: dict[str, str] = {
+    "069500": "KODEX 200",
+    "229200": "KODEX 코스닥150",
+    "102110": "TIGER 200",
+    "232080": "TIGER 코스닥150",
 }
 
 # KIS index codes (idxcode.mst: market digit + 4-digit code; tr_key is the 4 digits).
 INDICES: dict[str, str] = {
+    "0001": "KOSPI",
     "2001": "KOSPI200",
     "3003": "KOSDAQ150",
 }
@@ -106,4 +106,4 @@ def subscriptions(today: date) -> list[tuple[str, str]]:
 
 def daily_etfs() -> dict[str, str]:
     """All collected ETFs; their PDF / NAV history are also saved once a day."""
-    return {**LIQUID, **WIDE}
+    return {**REFERENCES, **TARGETS}
