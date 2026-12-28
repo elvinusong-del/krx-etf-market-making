@@ -9,11 +9,9 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 # Chosen from real quotes (spread_survey, 2026-12-28): mean spread, traded value of that day.
-# Targets have a spread wider than the round-trip fee (2.9 bp) and a fair value that can be
-# estimated from a reference.
+# Targets have a spread wider than the round-trip fee (2.9 bp) and a heavily traded ETF and
+# future on the same index, from which fair value can be estimated.
 TARGETS: dict[str, str] = {
-    "226490": "KODEX 코스피",  # 8.4 ticks, 7.8 bp, 7.3bn KRW
-    "277630": "TIGER 코스피",  # 10.4 ticks, 9.6 bp, 6.4bn KRW
     "105190": "ACE 200",  # 6.4 ticks, 4.0 bp, 26.0bn KRW
     "354500": "ACE 코스닥150",  # 3.5 ticks, 14.5 bp, 0.8bn KRW
     "270810": "RISE 코스닥150",  # 2.7 ticks, 11.4 bp, 2.8bn KRW
@@ -30,7 +28,6 @@ REFERENCES: dict[str, str] = {
 
 # KIS index codes (idxcode.mst: market digit + 4-digit code; tr_key is the 4 digits).
 INDICES: dict[str, str] = {
-    "0001": "KOSPI",
     "2001": "KOSPI200",
     "3003": "KOSDAQ150",
 }
