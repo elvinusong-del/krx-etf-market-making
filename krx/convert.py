@@ -9,9 +9,10 @@ ts_init is our receive time. ts_event is the exchange time, which KIS sends in w
 
 Order of books and trades: a trade arrives as a trade message and a book message, in either
 order. If the book comes first, Nautilus reduces the queue ahead of our order twice (issue
-#6000). So a trade whose volume is already missing from the latest book is moved to 1 ns
-before that book (see reorder). ts_init of a moved trade is therefore EARLIER than its real
-receive time: strategies must not use trades of the traded ETF as a signal.
+#6000). Each trade message carries the book just before the trade, so a trade that arrived
+after a newer book is moved to 1 ns before that book (see reorder). ts_init of a moved trade
+is therefore EARLIER than its real receive time: strategies must not use trades of the traded
+ETF as a signal.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from __future__ import annotations
 import argparse
 import csv
 import gzip
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -42,7 +43,12 @@ CATALOG_ROOT = ROOT / "catalog" / "krx"
 SESSION_START, SESSION_END = "090000", "152000"
 BOOK_FIELDS, TRADE_FIELDS = 63, 47  # checked on 2026-12-29
 BUY, SELL = "1", "5"  # CCLD_DVSN: aggressor side; "3" = auction
+LOOKBACK = 10  # received books searched for the book before a trade
+MAX_MOVE_NS = 200_000_000  # real cases are under 0.2 s; longer ones matched an old book by chance
 NS = 1_000_000_000
+
+# Best ask, best bid, their sizes, total ask size, total bid size (raw strings)
+State = tuple[str, str, str, str, str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +59,7 @@ class Book:
     time: str  # exchange time HHMMSS
     asks: tuple[tuple[int, int], ...]  # (price, size), best first
     bids: tuple[tuple[int, int], ...]
+    state: State
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +72,7 @@ class Trade:
     size: int
     side: str  # BUY or SELL (aggressor)
     acml_vol: int  # cumulative volume of the day, unique per trade
+    before: State  # book just before the trade (checked on 2026-12-29, not documented by KIS)
 
 
 # ---------- raw file -> Book / Trade ----------
@@ -101,7 +109,7 @@ def read_books(lines: Iterable[str], code: str, stats: Counter) -> list[Book]:
         if not asks or not bids or bids[0][0] >= asks[0][0]:
             stats["book_not_normal"] += 1
             continue
-        out.append(Book(ns, seq, conn, f[1], asks, bids))
+        out.append(Book(ns, seq, conn, f[1], asks, bids, (f[3], f[13], f[23], f[33], f[43], f[44])))
     stats["book"] = len(out)
     return out
 
@@ -114,57 +122,39 @@ def read_trades(lines: Iterable[str], code: str, stats: Counter) -> list[Trade]:
         elif f[21] not in (BUY, SELL):
             stats["trade_auction"] += 1
         else:
-            out.append(Trade(ns, seq, conn, f[1], int(f[2]), int(f[12]), f[21], int(f[13])))
+            out.append(Trade(ns, seq, conn, f[1], int(f[2]), int(f[12]), f[21], int(f[13]),
+                             (f[10], f[11], *f[36:40])))
     stats["trade"] = len(out)
     return out
 
 
 # ---------- order of books and trades ----------
 
-def size_at(book: Book, side: str, price: int) -> int | None:
-    """Size a `side` aggressor could hit at this price; None if beyond the visible levels."""
-    levels = book.asks if side == BUY else book.bids
-    for p, q in levels:
-        if p == price:
-            return q
-    worst = levels[-1][0]
-    return None if (price > worst if side == BUY else price < worst) else 0
-
-
 def reorder(books: list[Book], trades: list[Trade], stats: Counter) -> list[Trade]:
-    """Move trades that the latest book already includes to 1 ns before that book.
+    """Move trades that arrived after a book which already includes them to 1 ns before it.
 
-    A trade is taken as included if, between the previous and the latest book, the size at its
-    price fell by at least the trade size, not counting trades received between the two books.
-    A cancellation of that size looks the same. The trade is then moved by mistake, by at most
-    one book interval, and the queue ahead of our order is not reduced twice in either case.
+    The latest received book equal to trade.before is the last one without the trade. If a
+    newer book was received before the trade message, the first such book includes the trade.
+    Without an equal book, or if the move would exceed MAX_MOVE_NS, the order is unknown and
+    the trade stays (counted).
     """
-    events = sorted([*books, *trades], key=lambda e: e.seq + e.conn * 10**12)  # stable
-    prev: Book | None = None
-    last: Book | None = None
-    between: Counter = Counter()  # traded between prev and last, by (side, price)
-    since: Counter = Counter()  # traded after last
-    used: Counter = Counter()  # decrease already matched to moved trades
+    events = sorted([*books, *trades], key=lambda e: (e.conn, e.seq))  # stable
+    recent: deque[Book] = deque(maxlen=LOOKBACK)  # newest first, of the current connection
     out = []
     for e in events:
-        if last is not None and e.conn != last.conn:  # books of different connections: no link
-            prev = last = None
-            between, since, used = Counter(), Counter(), Counter()
+        if recent and e.conn != recent[0].conn:
+            recent.clear()
         if isinstance(e, Book):
-            prev, last = last, e
-            between, since, used = since, Counter(), Counter()
+            recent.appendleft(e)
             continue
-        key = (e.side, e.price)
-        if prev is not None and e.time <= last.time:
-            before, after = size_at(prev, *key), size_at(last, *key)
-            if before is not None and after is not None \
-                    and before - after - between[key] - used[key] >= e.size:
-                used[key] += e.size
-                stats["trade_moved"] += 1
-                stats["moved_ms_max"] = max(stats["moved_ms_max"], (e.ts - last.ts) // 1_000_000)
-                out.append(replace(e, ts=last.ts - 1))
-                continue
-        since[key] += e.size
+        i = next((i for i, b in enumerate(recent) if b.state == e.before), None)
+        if i is None or (i > 0 and e.ts - recent[i - 1].ts > MAX_MOVE_NS):
+            stats["trade_no_match"] += 1
+        elif i > 0:
+            ts = recent[i - 1].ts - 1
+            stats["trade_moved"] += 1
+            stats["moved_ms_max"] = max(stats["moved_ms_max"], (e.ts - ts) // 1_000_000)
+            e = replace(e, ts=ts)
         out.append(e)
     out.sort(key=lambda t: t.ts)
     return out
