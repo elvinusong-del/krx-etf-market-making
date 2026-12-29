@@ -32,6 +32,7 @@ krx/universe.py         대상·기준·선물·지수 목록, 선물 최근월�
 krx/kis.py              KIS 인증(접속키, 접근토큰 캐시), REST 조회
 krx/collector.py        실시간 수집기 (원본 저장, 자동 재접속, 이벤트 기록)
 krx/daily_snapshot.py   구성종목·NAV 이력·현재가 일일 저장
+krx/convert.py          수집한 원본을 Nautilus 호가·체결 데이터로 변환 (정규장만, catalog/에 저장)
 krx/spread_survey.py    ETF 40종의 실제 스프레드를 하루 동안 1분마다 조사 (REST)
 krx/deploy/             서버 설치 스크립트, systemd 서비스·타이머
 tests/                  테스트 (가짜 KIS 서버로 재접속까지 확인)
